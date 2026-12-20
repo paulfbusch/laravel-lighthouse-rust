@@ -233,6 +233,7 @@ pub(crate) struct FieldPlan {
     pub(crate) builder: Option<String>,
     pub(crate) has_rules: bool,
     pub(crate) has_hash: bool,
+    pub(crate) has_where_key: bool,
     /// The GraphQL type of the rows the field queries.
     pub(crate) model_type: String,
     /// `@builder(method: ..., value: ...)` on the field.
@@ -259,6 +260,11 @@ pub(crate) struct FieldPlan {
 }
 
 impl FieldPlan {
+    /// Delete, force-delete or restore through a primary key filter.
+    pub(crate) fn is_keyed_mutation(&self) -> bool {
+        self.has_where_key && self.is_mutation()
+    }
+
     /// Whether the field writes models (and runs in a transaction).
     pub(crate) fn is_mutation(&self) -> bool {
         matches!(
@@ -829,7 +835,11 @@ pub(crate) fn plan_field(
         &mut std::collections::HashSet::new(),
     )?;
 
-    if matches!(resolver, Resolver::Delete | Resolver::ForceDelete | Resolver::Restore) && field.args.is_empty() {
+    let deletes = matches!(resolver, Resolver::Delete | Resolver::ForceDelete | Resolver::Restore);
+    let where_key = super::args::has_where_key(document, &field.args, deletes.then_some(return_type.as_str()));
+    let has_query_args = || where_key || has_builder_args(document, &field.args);
+
+    if deletes && field.args.is_empty() {
         return Err(error(
             ty,
             field,
@@ -922,7 +932,7 @@ pub(crate) fn plan_field(
     }
 
     if matches!(resolver, Resolver::Find | Resolver::First)
-        && !has_builder_args(document, &field.args)
+        && !has_query_args()
         && field_conditions.is_empty()
         && scopes.is_empty()
         && matches!(resolver, Resolver::Find)
@@ -957,7 +967,7 @@ pub(crate) fn plan_field(
         .directive("paginate")
         .is_some_and(|directive| directive.has("resolver"))
         && (!scopes.is_empty()
-            || has_builder_args(document, &field.args)
+            || has_query_args()
             || !field_conditions.is_empty()
             || !field_orders.is_empty()
             || !field_builders.is_empty()
@@ -1101,6 +1111,32 @@ pub(crate) fn plan_field(
         }
     }
 
+    if deletes && where_key && cans.iter().any(|can| can.bool("resolved") == Some(true)) {
+        return Err(error(
+            ty,
+            field,
+            "Cannot authorize after writing models with @whereKey. Use @canFind or @canQuery.",
+        ));
+    }
+
+    // Only model queries consume key filters. In particular, do not synthesize
+    // missing attributes on create/update inputs or change custom resolver arguments.
+    let has_where_key = where_key
+        && matches!(
+            resolver,
+            Resolver::All
+                | Resolver::Find
+                | Resolver::First
+                | Resolver::Paginate(_)
+                | Resolver::Count { .. }
+                | Resolver::Aggregate { .. }
+                | Resolver::Relation(..)
+                | Resolver::MorphTo(_)
+                | Resolver::Delete
+                | Resolver::ForceDelete
+                | Resolver::Restore
+        );
+
     Ok(FieldPlan {
         #[cfg(feature = "laravel")]
         enhancement: false,
@@ -1141,5 +1177,6 @@ pub(crate) fn plan_field(
         builder,
         has_rules,
         has_hash,
+        has_where_key,
     })
 }

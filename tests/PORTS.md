@@ -166,6 +166,21 @@ Rust retains same-parent public relation-field lookup and native `Null` scope pa
 builder decorator or dotted relation paths. Counts still load related rows; no SQL-count, batching/query-count,
 concurrent-request or full PHP parity claim. See [NOTICE](../NOTICE) for provenance.
 
+## Native primary key filters
+
+The `@whereKey` cases were compared locally through GraphQL and SQLite with nuwave/lighthouse v6.72.5
+and v6.79.0 (`0f93c06315d3f3fc264c2076721ef194e270b572`). `ResolveInfo::applyArgBuilderDirectives` visits
+each input and `WhereKeyDirective::handleBuilder` applies each key to the Eloquent builder separately.
+
+- `core.rs` covers a custom primary key, omitted variables, explicit null, defaults, input lists and intersecting keys.
+- `queries.rs` checks pagination, counts, preloaded relations, cache keys and rejection by `@paginate(resolver:)`.
+- `mutations.rs` checks the returned IDs and persisted rows for deletes and restores, including limited selections,
+  authorization, validation and nested writes.
+
+Scope overrides, cache keys, nested lists and the additional write safeguards are native Rust controls.
+Rust still restores only deleted rows. The PHP comparison covered arguments and input fields, excluding the
+PHP field-level `@whereKey(value:)` form.
+
 ## Native handler characterization (not PHP ports)
 
 - `core.rs::where_conditions_rejects_unknown_handler_at_schema_build`,

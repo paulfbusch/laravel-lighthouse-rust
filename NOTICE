@@ -44,6 +44,9 @@ Native validator rule-parse handling was informed by nuwave/lighthouse v6.79.0
 (0f93c06315d3f3fc264c2076721ef194e270b572), src/Validation/ValidatorDirective.php::rules.
 PHP sources and tests were consulted, not executed or copied; the native controls in tests/PORTS.md are not upstream test ports.
 
+Native @whereKey tests were checked against nuwave/lighthouse v6.72.5 and v6.79.0 (commits above).
+The PHP implementation was run locally with SQLite. No PHP source or tests were copied. See tests/PORTS.md.
+
 The schema in graphql/schema.graphql is Lighthouse's default schema. The original is licensed under the MIT License:
 
 

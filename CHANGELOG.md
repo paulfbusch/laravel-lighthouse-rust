@@ -23,6 +23,10 @@ All notable changes to this project are documented here. The format follows
   resolution, including methods that return scalars.
 - Fail the GraphQL field on unsupported `@validator` callback rules or missing required rule parameters instead
   of silently dropping validation.
+- Each supplied `@whereKey` filter must now match, including filters in input objects. An empty list or explicit
+  `null` matches no rows. Omitting a key leaves other filters in effect. `@delete`, `@forceDelete` and `@restore`
+  with `@whereKey` reject unfiltered writes and respect the authorized selection. These mutations reject
+  `@canResolved` and `@can(resolved: true)` at schema build time. Use `@canFind` or `@canQuery` instead.
 
 ## [0.9.0] - 2026-12-19
 

@@ -312,7 +312,8 @@ async fn paginate_resolver_returns_its_envelope_without_model_queries() {
 fn paginator_resolver_schema(field: &str) -> laravel_lighthouse::Lighthouse {
     laravel_lighthouse::Lighthouse::new()
         .schema_sdl(format!(
-            "type Query {{ {field} }} type User {{ id: ID! posts: [Post!]! @hasMany }} type Post {{ id: ID! }} input Filter {{ id: Int @eq }}"
+            "type Query {{ {field} }} type User {{ id: ID! posts: [Post!]! @hasMany }} type Post {{ id: ID! }}
+             input Filter {{ id: Int @eq }} input KeyFilter {{ ids: [ID!] @whereKey }}"
         ))
         .resolver("Page", |_| async { Ok(Value::Null) })
 }
@@ -366,6 +367,7 @@ fn paginate_resolver_rejects_ignored_query_constraints() {
         "users: [User!]! @paginate(resolver: \"Page\", scopes: [\"tenant\"])",
         "users(id: Int @eq): [User!]! @paginate(resolver: \"Page\")",
         "users(input: Filter @spread): [User!]! @paginate(resolver: \"Page\")",
+        "users(input: KeyFilter): [User!]! @paginate(resolver: \"Page\")",
         "users(where: _ @whereConditions(columns: [\"id\"])): [User!]! @paginate(resolver: \"Page\")",
         "users(hasPosts: _ @whereHasConditions(relation: \"posts\", columns: [\"id\"])): [User!]! @paginate(resolver: \"Page\")",
         "users: [User!]! @paginate(resolver: \"Page\") @where(key: \"id\", value: 1)",
@@ -960,6 +962,80 @@ async fn between_null_like_key_limit_and_date_clauses() {
 
     let response = app.graphql("{ postsSince(year: 2026) { id } }").await;
     assert_eq!(ids(&response, "data.postsSince"), ["3", "4"]);
+}
+
+#[laravel::test]
+async fn empty_where_key_limits_rows_totals_and_preloaded_relations() {
+    let lighthouse = common::lighthouse().schema_sdl(
+        r#"
+        type Query {
+            posts(ids: [ID!]! @whereKey): [Post!]! @paginate
+            count(ids: [ID!]! @whereKey): Int! @count(model: "Post")
+            users: [User!]! @all @lazyLoad(relations: ["posts"]) @orderBy(column: "id")
+        }
+        type User { posts(ids: [ID!] @whereKey): [Post!]! @hasMany }
+        type Post { id: ID! }
+        "#,
+    );
+    let provider = laravel_lighthouse::LighthouseServiceProvider::new(lighthouse)
+        .model::<common::User>()
+        .model::<common::Post>();
+    let app = common::app_from(common::configure_with(provider)).await;
+
+    app.graphql_with(
+        "query ($ids: [ID!]!) {
+            posts(ids: $ids, first: 2) { data { id } paginatorInfo { total } }
+            count(ids: $ids)
+            users { posts(ids: $ids) { id } selected: posts(ids: [2, 4]) { id } }
+        }",
+        json!({"ids": []}),
+    )
+    .await
+    .assert_graphql_ok()
+    .assert_json_path("data.posts", json!({"data": [], "paginatorInfo": {"total": 0}}))
+    .assert_json_path("data.count", 0)
+    .assert_json_path(
+        "data.users",
+        json!([
+            {"posts": [], "selected": [{"id": "2"}]},
+            {"posts": [], "selected": [{"id": "4"}]},
+            {"posts": [], "selected": []}
+        ]),
+    );
+}
+
+#[laravel::test]
+async fn where_key_cache_keeps_filters_hidden_by_spread_and_drop() {
+    let lighthouse = common::lighthouse().schema_sdl(
+        r#"
+        input Filter { ids: [ID!] @whereKey, status: String @eq @drop }
+        input Paging { take: Int @limit }
+        type Query {
+            posts(ids: [ID!] @whereKey, input: Filter @spread, paging: Paging): [Post!]! @all @orderBy(column: "id") @cache
+        }
+        type Post { id: ID! }
+        "#,
+    );
+    let provider = laravel_lighthouse::LighthouseServiceProvider::new(lighthouse).model::<common::Post>();
+    let app = common::app_from(common::configure_with(provider)).await;
+
+    app.graphql("{ posts(input: {ids: [1, 2]}) { id } }")
+        .await
+        .assert_graphql_ok()
+        .assert_json_path("data.posts", json!([{"id":"1"}, {"id":"2"}]));
+    app.graphql("{ posts(ids: [], input: {ids: [1, 2]}) { id } }")
+        .await
+        .assert_graphql_ok()
+        .assert_json_path("data.posts", json!([]));
+    app.graphql(r#"{ posts(input: {ids: [1, 2], status: "draft"}) { id } }"#)
+        .await
+        .assert_graphql_ok()
+        .assert_json_path("data.posts", json!([{"id":"2"}]));
+    // An unrelated input without @spread must not acquire a limit just because the field accepts keys.
+    app.graphql("{ posts(paging: {take: 1}) { id } }")
+        .await
+        .assert_graphql_ok()
+        .assert_json_path("data.posts", json!([{"id":"1"}, {"id":"2"}, {"id":"3"}, {"id":"4"}]));
 }
 
 #[laravel::test]

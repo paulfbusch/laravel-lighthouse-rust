@@ -11,7 +11,7 @@ use super::resolve::Shared;
 use crate::datasource::{Context, Mutation, MutationOutput, Row};
 use crate::error::{Error, Result};
 use crate::query::{Condition, QuerySpec, Trashed};
-use crate::schema::{Directive, HasDirectives, InputValueDef, Kind};
+use crate::schema::{Directive, Document, HasDirectives, InputValueDef, Kind};
 
 /// The operations an argument asks for on one relation.
 #[derive(Debug, Clone)]
@@ -32,8 +32,29 @@ fn input_fields<'a>(shared: &'a Shared, type_name: &str) -> &'a [InputValueDef] 
     }
 }
 
-fn is_relation(shared: &Shared, model_type: &str, name: &str) -> bool {
-    shared.relation(model_type, name).is_some() || morph_to_field(shared, model_type, name).is_some()
+/// Relation inputs belong to the related model, even if they have their own key filters.
+pub(crate) fn is_write(document: &Document, model_type: &str, def: &InputValueDef) -> bool {
+    if def.has_directive("spread") {
+        return false;
+    }
+    if def.has_directive("nest") || ARG_RESOLVERS.iter().any(|name| def.has_directive(name)) {
+        return true;
+    }
+    let name = def
+        .directive("rename")
+        .and_then(|d| d.string("attribute"))
+        .unwrap_or(&def.name);
+    document.is_input(def.ty.base())
+        && document
+            .get(model_type)
+            .and_then(|ty| ty.field(name))
+            .is_some_and(|field| {
+                field.has_directive("morphTo")
+                    || field
+                        .directives()
+                        .iter()
+                        .any(|d| RelationKind::from_directive(&d.name).is_some())
+            })
 }
 
 fn morph_to_field<'a>(shared: &'a Shared, model_type: &str, name: &str) -> Option<&'a Directive> {
@@ -90,7 +111,7 @@ pub(crate) fn split(
             continue;
         }
 
-        if input && is_relation(shared, model_type, &name) {
+        if input && is_write(&shared.document, model_type, def) {
             if let Json::Object(row) = value {
                 ops.push(NestedOp {
                     relation: name,

@@ -118,6 +118,10 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
 
     let document = &shared.document;
     let mut args = call.args;
+    if plan.has_where_key {
+        let parent = plan.is_keyed_mutation().then_some(plan.model_type.as_str());
+        super::args::coerce_filters(document, &plan.field.args, &mut args, parent, &mut Vec::new())?;
+    }
     prepare(
         document,
         &shared.enums,
@@ -129,7 +133,15 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
 
     if plan.has_rules || plan.validator.is_some() {
         let mut rules = Vec::new();
-        collect_rules(&shared.lighthouse, document, &plan.field.args, &args, "", &mut rules)?;
+        collect_rules(
+            &shared.lighthouse,
+            document,
+            &plan.field.args,
+            &args,
+            "",
+            plan.has_where_key,
+            &mut rules,
+        )?;
         if let Some(name) = &plan.validator
             && let Some(validator) = shared.lighthouse.validators.get(name)
         {
@@ -148,8 +160,10 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
 
     inject(&mut args, &plan.injects, context);
 
-    let mut builder = BuilderArgs::default();
-    builder_args(document, &plan.field.args, &args, &mut builder)?;
+    let mut builder = builder_args(document, plan, &args)?;
+    // Keep filters that @spread, @rename or @drop can hide in the final arguments.
+    let cache_args = (plan.has_where_key && plan.cache.is_some()).then(|| args.clone());
+
     if let Some(relation) = &plan.where_auth
         && let Some(found) = shared.relation(&plan.model_type, relation)
     {
@@ -185,9 +199,12 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
     }
     let root = root.as_ref();
 
+    let mut authorized = Vec::new();
     for can in plan.cans.iter().filter(|can| !can.bool("resolved").unwrap_or(false)) {
         let outcome = authorize(shared, plan, can, context, final_args, root, builder, None).await;
-        if let Some(value) = can_outcome(can, outcome)? {
+        if let Ok(Some(keys)) = outcome {
+            authorized.push(keys);
+        } else if let Some(value) = can_outcome(can, outcome)? {
             return Ok(value);
         }
     }
@@ -201,6 +218,8 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
                 context,
                 root,
                 args: final_args,
+                cache_args: cache_args.as_ref(),
+                authorized: &authorized,
                 #[cfg(feature = "laravel")]
                 enhancement: prepared.enhancement(),
                 parent_type: &plan.parent,
@@ -229,6 +248,8 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
                 context: &info.context,
                 root: info.root.as_ref(),
                 args: &info.args,
+                cache_args: cache_args.as_ref(),
+                authorized: &authorized,
                 #[cfg(feature = "laravel")]
                 enhancement: prepared.enhancement(),
                 parent_type: &plan.parent,
@@ -243,11 +264,19 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
     next.run(info).await
 }
 
+/// The rows checked by a same-model @canFind or @canQuery before a keyed write.
+struct AuthorizedKeys {
+    ids: Vec<Json>,
+    by_query: bool,
+}
+
 #[derive(Clone, Copy)]
 struct ResolvedCall<'a> {
     context: &'a Context,
     root: Option<&'a Row>,
     args: &'a Row,
+    cache_args: Option<&'a Row>,
+    authorized: &'a [AuthorizedKeys],
     #[cfg(feature = "laravel")]
     enhancement: Option<&'a Arc<super::enhancement::Snapshot>>,
     parent_type: &'a str,
@@ -266,7 +295,17 @@ async fn finish(
     let root = call.root;
     let final_args = call.args;
     let cache_key = match &plan.cache {
-        Some(cache) => Some(super::cache::key(shared, plan, cache, context, root, final_args).await?),
+        Some(cache) => Some(
+            super::cache::key(
+                shared,
+                plan,
+                cache,
+                context,
+                root,
+                call.cache_args.unwrap_or(final_args),
+            )
+            .await?,
+        ),
         None => None,
     };
     if let Some(key) = &cache_key
@@ -277,6 +316,14 @@ async fn finish(
 
     let mut result = if plan.is_mutation() {
         let work = async {
+            let target = if plan.is_keyed_mutation() {
+                let Some(query) = keyed_target(shared, plan, call, builder, !nested.is_empty()).await? else {
+                    return Ok(empty_selection(plan));
+                };
+                Some(query)
+            } else {
+                None
+            };
             let mut attributes = final_args.clone();
             let after = super::nested::apply_before(shared, context, &plan.model_type, nested, &mut attributes).await?;
             let result = resolve(
@@ -288,6 +335,7 @@ async fn finish(
                     ..call
                 },
                 builder,
+                target,
             )
             .await?;
             match &result {
@@ -302,7 +350,7 @@ async fn finish(
         };
         context.source().transaction(Box::pin(work)).await?
     } else {
-        resolve(shared, plan, loader, call, builder).await?
+        resolve(shared, plan, loader, call, builder, None).await?
     };
 
     for can in plan.cans.iter().filter(|can| can.bool("resolved").unwrap_or(false)) {
@@ -342,7 +390,7 @@ async fn finish(
 
 /// Apply a `@can*` directive's `action` to a failed check: pass the error on, report it as unauthorized, or
 /// return the `returnValue` instead.
-fn can_outcome(can: &Directive, outcome: Result<()>) -> Result<Option<Json>> {
+fn can_outcome<T>(can: &Directive, outcome: Result<T>) -> Result<Option<Json>> {
     let Err(error) = outcome else {
         return Ok(None);
     };
@@ -399,8 +447,8 @@ async fn model_query(
     }
     spec.conditions.extend(builder.conditions.iter().cloned());
 
-    if !builder.keys.is_empty() {
-        spec.filter(Condition::is_in(model.key.clone(), builder.keys.clone()));
+    for keys in &builder.key_sets {
+        spec.filter(Condition::is_in(model.key.clone(), keys.clone()));
     }
 
     spec.orders.extend(builder.orders.iter().cloned());
@@ -475,9 +523,42 @@ async fn model_query(
         }
     }
 
+    // Ordering, limits and global scopes alone must not select rows to modify.
+    if plan.is_keyed_mutation() && spec.conditions.iter().all(unrestricted) {
+        return Err(Error::client("Would modify all models, use an argument to filter."));
+    }
+
     apply_global_scopes(lighthouse, model, &mut spec, builder.trashed, &builder.without_scopes);
+    if model.table == plan.model.table {
+        mutation_visibility(plan, builder, &mut spec);
+    }
 
     Ok(spec)
+}
+
+/// Empty condition groups and empty exclusion lists compile to true.
+fn unrestricted(condition: &Condition) -> bool {
+    match condition {
+        Condition::All(items) => items.iter().all(unrestricted),
+        Condition::Any(items) => items.iter().any(unrestricted),
+        Condition::In {
+            values, negate: true, ..
+        } => values.is_empty(),
+        Condition::JsonContains {
+            value: Json::Array(items),
+            ..
+        } => items.is_empty(),
+        _ => false,
+    }
+}
+
+/// Authorization must see the same soft-deleted rows as the write.
+fn mutation_visibility(plan: &FieldPlan, builder: &BuilderArgs, query: &mut QuerySpec) {
+    match plan.resolver {
+        Resolver::ForceDelete if builder.trashed.is_none() => query.trashed = Trashed::With,
+        Resolver::Restore => query.trashed = Trashed::Only,
+        _ => {}
+    }
 }
 
 /// Apply a model's global scopes and its soft delete scope, except the ones an argument turned off.
@@ -514,6 +595,58 @@ fn single(rows: Vec<Row>) -> Json {
     rows.into_iter().next().map_or(Json::Null, Json::Object)
 }
 
+fn empty_selection(plan: &FieldPlan) -> Json {
+    if plan.field.ty.is_list() {
+        Json::Array(Vec::new())
+    } else {
+        Json::Null
+    }
+}
+
+fn selected_keys<'a>(rows: impl Iterator<Item = &'a Row>, key: &str) -> Result<Vec<Json>> {
+    rows.map(|row| row.get(key).filter(|id| !id.is_null()).cloned())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| Error::internal("Selected row has no primary key."))
+}
+
+/// Select inside the transaction before any nested writes. Bulk UPDATE and DELETE
+/// do not carry a SELECT's limit or offset, so pin those writes to the selected keys.
+async fn keyed_target(
+    shared: &Shared,
+    plan: &FieldPlan,
+    call: ResolvedCall<'_>,
+    builder: &BuilderArgs,
+    nested: bool,
+) -> Result<Option<QuerySpec>> {
+    if builder.selects_nothing() {
+        return Ok(None);
+    }
+
+    let mut query = model_query(shared, plan, &plan.model, builder, call.args, true).await?;
+    let key = &plan.model.key;
+    for checked in call.authorized {
+        if checked.ids.is_empty() {
+            return Ok(None);
+        }
+        query.filter(Condition::is_in(key, checked.ids.clone()));
+        if checked.by_query {
+            // The gate already selected this page. A changed sort order must not select different rows.
+            query.limit = None;
+            query.offset = None;
+        }
+    }
+    if nested || query.limit.is_some() || query.offset.is_some() {
+        let rows = call.context.source().select(query.clone()).await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        query.filter(Condition::is_in(key, selected_keys(rows.iter(), key)?));
+        query.limit = None;
+        query.offset = None;
+    }
+    Ok(Some(query))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn resolve(
     shared: &Shared,
@@ -521,6 +654,7 @@ async fn resolve(
     loader: Option<&DataLoader<BatchLoader>>,
     call: ResolvedCall<'_>,
     builder: &BuilderArgs,
+    target: Option<QuerySpec>,
 ) -> Result<Json> {
     let context = call.context;
     let root = call.root;
@@ -743,54 +877,33 @@ async fn resolve(
             Ok(output.map_or(Json::Null, Json::Object))
         }
         Resolver::Delete | Resolver::ForceDelete | Resolver::Restore => {
-            let mut keyed = BuilderArgs::default();
-            let builder = if builder.is_empty() {
-                let ids: Vec<Json> = match final_args.values().next() {
-                    Some(Json::Array(ids)) => ids.clone(),
-                    Some(Json::Null) | None => Vec::new(),
-                    Some(id) => vec![id.clone()],
-                };
-                if ids.is_empty() {
-                    return Ok(if plan.field.ty.is_list() {
-                        Json::Array(Vec::new())
-                    } else {
-                        Json::Null
-                    });
+            let query = if let Some(target) = target {
+                target
+            } else if builder.is_empty() {
+                // Only plain ID mutations can use the first argument as an implicit key.
+                let mut keyed = BuilderArgs::default();
+                keyed.where_key(final_args.values().next().unwrap_or(&Json::Null));
+                if keyed.selects_nothing() {
+                    return Ok(empty_selection(plan));
                 }
-                keyed.keys = ids;
                 keyed.trashed = builder.trashed;
-                &keyed
+                model_query(shared, plan, model, &keyed, final_args, true).await?
             } else {
-                builder
+                model_query(shared, plan, model, builder, final_args, true).await?
             };
 
-            let mut spec = model_query(shared, plan, model, builder, final_args, true).await?;
-            let mutation = match &plan.resolver {
-                Resolver::ForceDelete => {
-                    if builder.trashed.is_none() {
-                        spec.trashed = Trashed::With;
-                    }
-                    Mutation::Delete {
-                        query: spec,
-                        force: true,
-                    }
-                }
-                Resolver::Restore => {
-                    spec.trashed = Trashed::Only;
-                    Mutation::Restore { query: spec }
-                }
+            let mutation = match plan.resolver {
+                Resolver::Restore => Mutation::Restore { query },
                 _ => Mutation::Delete {
-                    query: spec,
-                    force: false,
+                    query,
+                    force: matches!(plan.resolver, Resolver::ForceDelete),
                 },
             };
-
             let outputs = source.mutate(vec![mutation]).await?;
             let rows = match outputs.into_iter().next() {
                 Some(MutationOutput::Many(rows)) => rows,
                 _ => Vec::new(),
             };
-
             Ok(if plan.field.ty.is_list() {
                 rows_json(rows)
             } else {
@@ -1235,7 +1348,7 @@ async fn authorize(
     root: Option<&Row>,
     builder: &BuilderArgs,
     resolved: Option<&Json>,
-) -> Result<()> {
+) -> Result<Option<AuthorizedKeys>> {
     let abilities = can.strings("ability").unwrap_or_default();
     let model = match can.string("model") {
         Some(class) => super::plan::model_by_class(&shared.lighthouse, class),
@@ -1279,20 +1392,36 @@ async fn authorize(
                 apply(&mut spec, &Json::Null);
             }
         }
+        if plan.is_keyed_mutation() && model.table == plan.model.table {
+            apply_global_scopes(
+                &shared.lighthouse,
+                &model,
+                &mut spec,
+                builder.trashed,
+                &builder.without_scopes,
+            );
+            mutation_visibility(plan, builder, &mut spec);
+        }
         let rows = context.source().select(spec).await?;
-
-        if can.bool("findOrFail").unwrap_or(true) && rows.len() < ids.len() {
-            let missing = ids
-                .iter()
-                .find(|id| {
-                    let wanted = KeyValue::from_json(id);
-                    !rows
-                        .iter()
-                        .any(|row| row.get(&model.key).and_then(KeyValue::from_json) == wanted)
-                })
-                .cloned()
-                .unwrap_or(Json::Null);
-            return Err(not_found(&model, &missing));
+        if can.bool("findOrFail").unwrap_or(true)
+            && rows.len() < ids.len()
+            && let Some(missing) = ids.iter().find(|id| {
+                let wanted = KeyValue::from_json(id);
+                !rows
+                    .iter()
+                    .any(|row| row.get(&model.key).and_then(KeyValue::from_json) == wanted)
+            })
+        {
+            return Err(not_found(&model, missing));
+        }
+        // An omitted key leaves other predicates active. Never authorize such
+        // a write by iterating an empty list of subjects.
+        if plan.is_keyed_mutation()
+            && rows.is_empty()
+            && !builder.selects_nothing()
+            && (ids.is_empty() || model.table != plan.model.table)
+        {
+            return Err(Error::Authorization(None));
         }
 
         rows.into_iter().map(Some).collect()
@@ -1326,7 +1455,12 @@ async fn authorize(
         }
     }
 
-    Ok(())
+    let by_query = can.bool("query").unwrap_or(false);
+    if plan.is_keyed_mutation() && model.table == plan.model.table && (by_query || can.string("find").is_some()) {
+        let ids = selected_keys(subjects.iter().flatten(), &model.key)?;
+        return Ok(Some(AuthorizedKeys { ids, by_query }));
+    }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]

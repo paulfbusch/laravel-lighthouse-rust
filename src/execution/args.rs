@@ -3,6 +3,7 @@
 
 use serde_json::{Map, Value as Json};
 
+use super::plan::FieldPlan;
 use super::value::Enums;
 use crate::datasource::{Context, DataSource, Row};
 use crate::error::{Error, Result};
@@ -19,6 +20,101 @@ fn input_fields<'a>(document: &'a Document, ty: &Ty) -> Option<&'a [InputValueDe
         Kind::Input { fields } => Some(fields),
         _ => None,
     }
+}
+
+/// A nested mutation starts a separate model selection. Recursive input types
+/// only need to be inspected once in each context.
+pub(crate) fn has_where_key(document: &Document, defs: &[InputValueDef], parent: Option<&str>) -> bool {
+    fn contains<'a>(
+        document: &'a Document,
+        defs: &'a [InputValueDef],
+        parent: Option<&str>,
+        visited: &mut std::collections::HashSet<(&'a str, bool)>,
+    ) -> bool {
+        defs.iter().any(|def| {
+            if parent.is_some_and(|ty| super::nested::is_write(document, ty, def)) {
+                return false;
+            }
+            let parent = parent.filter(|_| def.has_directive("spread"));
+            def.has_directive("whereKey")
+                || input_fields(document, &def.ty).is_some_and(|fields| {
+                    visited.insert((def.ty.base(), parent.is_some())) && contains(document, fields, parent, visited)
+                })
+        })
+    }
+
+    contains(document, defs, parent, &mut std::collections::HashSet::new())
+}
+
+/// The dynamic schema leaves input field defaults and singleton lists to the resolver.
+/// Coerce them before ID conversion, validation and builder directives run.
+pub(crate) fn coerce_filters<'a>(
+    document: &'a Document,
+    defs: &'a [InputValueDef],
+    args: &mut Row,
+    parent: Option<&str>,
+    expanding: &mut Vec<&'a InputValueDef>,
+) -> Result<()> {
+    for def in defs {
+        // A filter default must never start a write or opt out of an existing scope.
+        if def.has_directive("withoutGlobalScopes")
+            || def.has_directive("trashed")
+            || parent.is_some_and(|ty| super::nested::is_write(document, ty, def))
+        {
+            if !expanding.is_empty() {
+                args.remove(&def.name);
+            }
+            continue;
+        }
+        let (value, defaulted) = if let Some(value) = args.get_mut(&def.name) {
+            (value, false)
+        } else {
+            let Some(default) = &def.default else { continue };
+            if expanding.contains(&def) {
+                return Err(Error::internal("Cyclic input field default."));
+            }
+            expanding.push(def);
+            let value = args
+                .entry(&def.name)
+                .or_insert_with(|| super::value::to_json(default.clone()));
+            (value, true)
+        };
+
+        let parent = parent.filter(|_| def.has_directive("spread"));
+        coerce_filter_value(document, &def.ty, value, parent, expanding)?;
+        if defaulted {
+            expanding.pop();
+        }
+    }
+
+    Ok(())
+}
+
+fn coerce_filter_value<'a>(
+    document: &'a Document,
+    ty: &Ty,
+    value: &mut Json,
+    parent: Option<&str>,
+    expanding: &mut Vec<&'a InputValueDef>,
+) -> Result<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    if let Some(item) = ty.item() {
+        if !value.is_array() {
+            *value = Json::Array(vec![value.take()]);
+        }
+        if let Json::Array(items) = value {
+            for value in items {
+                coerce_filter_value(document, item, value, parent, expanding)?;
+            }
+        }
+    } else if let Json::Object(row) = value
+        && let Some(fields) = input_fields(document, ty)
+    {
+        coerce_filters(document, fields, row, parent, expanding)?;
+    }
+    Ok(())
 }
 
 /// Map enum names to internal values, trim strings and turn empty strings into null.
@@ -188,6 +284,7 @@ pub(crate) fn collect_rules(
     defs: &[InputValueDef],
     args: &Row,
     prefix: &str,
+    nested_lists: bool,
     out: &mut Vec<FieldRules>,
 ) -> Result<()> {
     for def in defs {
@@ -243,24 +340,36 @@ pub(crate) fn collect_rules(
         };
         let validator = input_validator(lighthouse, document, def.ty.base());
 
-        let nested = |row: &Row, path: &str, out: &mut Vec<FieldRules>| {
-            if let Some(validator) = validator {
-                out.extend(validator_rules(validator.as_ref(), row, path)?);
-            }
-            collect_rules(lighthouse, document, fields, row, path, out)
-        };
+        if let Some(value) = value {
+            visit_inputs(value, &path, nested_lists, &mut |row, path| {
+                if let Some(validator) = validator {
+                    out.extend(validator_rules(validator.as_ref(), row, path)?);
+                }
+                collect_rules(lighthouse, document, fields, row, path, nested_lists, out)
+            })?;
+        }
+    }
+    Ok(())
+}
 
-        match value {
-            Some(Json::Object(row)) => nested(row, &path, out)?,
-            Some(Json::Array(items)) => {
-                for (index, item) in items.iter().enumerate() {
-                    if let Json::Object(row) = item {
-                        nested(row, &format!("{path}.{index}"), out)?;
-                    }
+/// Visit the same input objects for validation and filtering. Only validation needs indexed paths.
+fn visit_inputs(
+    value: &Json,
+    path: &str,
+    nested_lists: bool,
+    visit: &mut impl FnMut(&Row, &str) -> Result<()>,
+) -> Result<()> {
+    match value {
+        Json::Object(row) => visit(row, path)?,
+        Json::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                if nested_lists || item.is_object() {
+                    let indexed = (!path.is_empty()).then(|| format!("{path}.{index}"));
+                    visit_inputs(item, indexed.as_deref().unwrap_or_default(), nested_lists, visit)?;
                 }
             }
-            _ => {}
         }
+        _ => {}
     }
     Ok(())
 }
@@ -536,7 +645,8 @@ pub(crate) struct BuilderArgs {
     pub(crate) limit: Option<u64>,
     pub(crate) scopes: Vec<(String, Json)>,
     pub(crate) searches: Vec<String>,
-    pub(crate) keys: Vec<Json>,
+    /// One set per supplied `@whereKey`. An empty set matches nothing. An omitted key adds no set.
+    pub(crate) key_sets: Vec<Vec<Json>>,
     pub(crate) trashed: Option<Trashed>,
     pub(crate) without_scopes: Vec<String>,
     /// `@whereConditions` values, and `@whereHasConditions` values with their relation.
@@ -546,13 +656,25 @@ pub(crate) struct BuilderArgs {
 }
 
 impl BuilderArgs {
+    pub(crate) fn where_key(&mut self, value: &Json) {
+        self.key_sets.push(match value {
+            Json::Array(values) => values.clone(),
+            Json::Null => Vec::new(),
+            key => vec![key.clone()],
+        });
+    }
+
+    pub(crate) fn selects_nothing(&self) -> bool {
+        self.key_sets.iter().any(Vec::is_empty)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.conditions.is_empty()
             && self.orders.is_empty()
             && self.limit.is_none()
             && self.scopes.is_empty()
             && self.searches.is_empty()
-            && self.keys.is_empty()
+            && self.key_sets.is_empty()
             && self.where_conditions.is_empty()
             && self.builder_methods.is_empty()
     }
@@ -682,14 +804,34 @@ fn pair(document: &Document, def: &InputValueDef, value: &Json) -> Option<(Json,
 }
 
 /// Collect the builder directives of the given (prepared) arguments.
-pub(crate) fn builder_args(
+pub(crate) fn builder_args(document: &Document, plan: &FieldPlan, args: &Row) -> Result<BuilderArgs> {
+    let mut out = BuilderArgs::default();
+    collect_builder_args(document, plan, &plan.field.args, args, true, &mut out)?;
+    // Resolvers such as @update only use these keys for authorization. Preserve
+    // the original set of subjects when the resolver does not use a model query.
+    if !plan.has_where_key && !out.key_sets.is_empty() {
+        let keys: Vec<_> = std::mem::take(&mut out.key_sets).into_iter().flatten().collect();
+        if !keys.is_empty() {
+            out.key_sets.push(keys);
+        }
+    }
+    Ok(out)
+}
+
+fn collect_builder_args(
     document: &Document,
+    plan: &FieldPlan,
     defs: &[InputValueDef],
     args: &Row,
+    flat: bool,
     out: &mut BuilderArgs,
 ) -> Result<()> {
+    let controls = flat || has_where_key(document, defs, None);
     for def in defs {
         let Some(value) = args.get(&def.name) else { continue };
+        if flat && plan.is_keyed_mutation() && super::nested::is_write(document, &plan.model_type, def) {
+            continue;
+        }
 
         for directive in def.directives() {
             let column = column_of(def, directive);
@@ -730,11 +872,7 @@ pub(crate) fn builder_args(
                         out.conditions.push(Condition::Null { column, negate: !null });
                     }
                 }
-                "whereKey" => match value {
-                    Json::Array(values) => out.keys.extend(values.iter().cloned()),
-                    Json::Null => {}
-                    other => out.keys.push(other.clone()),
-                },
+                "whereKey" => out.where_key(value),
                 "whereJsonContains" => {
                     if !value.is_null() {
                         out.conditions.push(Condition::JsonContains {
@@ -748,7 +886,7 @@ pub(crate) fn builder_args(
                         out.conditions.push(condition);
                     }
                 }
-                "trashed" => {
+                "trashed" if flat => {
                     out.trashed = match value.as_str() {
                         Some("ONLY" | "only") => Some(Trashed::Only),
                         Some("WITH" | "with") => Some(Trashed::With),
@@ -756,7 +894,7 @@ pub(crate) fn builder_args(
                         _ => out.trashed,
                     };
                 }
-                "withoutGlobalScopes" => {
+                "withoutGlobalScopes" if flat => {
                     if value.as_bool() == Some(true) {
                         out.without_scopes
                             .extend(directive.strings("names").unwrap_or_default());
@@ -796,26 +934,26 @@ pub(crate) fn builder_args(
                         });
                     }
                 }
-                "builder" => {
+                "builder" if controls => {
                     if let Some(method) = directive.string("method") {
                         out.builder_methods.push((method.to_owned(), value.clone()));
                     }
                 }
-                "limit" => {
+                "limit" if controls => {
                     if let Some(limit) = value.as_u64() {
                         out.limit = Some(limit);
                     }
                 }
-                "scope" => {
+                "scope" if controls => {
                     let name = directive.string("name").unwrap_or(&def.name).to_owned();
                     out.scopes.push((name, value.clone()));
                 }
-                "search" => {
+                "search" if controls => {
                     if let Some(terms) = value.as_str() {
                         out.searches.push(terms.to_owned());
                     }
                 }
-                "orderBy" => {
+                "orderBy" if controls => {
                     if let Json::Array(clauses) = value {
                         for clause in clauses {
                             let Some(column) = clause.get("column").and_then(Json::as_str) else {
@@ -836,10 +974,19 @@ pub(crate) fn builder_args(
             }
         }
 
-        if def.has_directive("spread")
-            && let (Some(fields), Json::Object(row)) = (input_fields(document, &def.ty), value)
+        // Keep sibling predicates with the key. Only the original flat and
+        // `@spread` paths may change global and soft-delete scopes.
+        let spread = flat && def.has_directive("spread");
+        if (plan.has_where_key || spread)
+            && let Some(fields) = input_fields(document, &def.ty)
         {
-            builder_args(document, fields, row, out)?;
+            match value {
+                Json::Object(row) => collect_builder_args(document, plan, fields, row, spread, out)?,
+                Json::Array(_) if plan.has_where_key => visit_inputs(value, "", true, &mut |row, _| {
+                    collect_builder_args(document, plan, fields, row, false, out)
+                })?,
+                _ => {}
+            }
         }
     }
 

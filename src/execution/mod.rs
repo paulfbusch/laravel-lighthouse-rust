@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use async_graphql::dataloader::DataLoader;
 use async_graphql::dynamic::{
-    Enum, EnumItem, Field, FieldFuture, FieldValue, InputObject, InputValue, Interface, InterfaceField, Object, Scalar,
-    Schema, Union,
+    Enum, EnumItem, Field, FieldFuture, InputObject, InputValue, Interface, InterfaceField, Object, Scalar, Schema,
+    Union,
 };
 use async_graphql::{Request, Response, SDLExportOptions};
 
@@ -75,6 +75,46 @@ fn row_from_args(args: &async_graphql::dynamic::ObjectAccessor<'_>) -> Row {
         .collect()
 }
 
+// async-graphql resolves an omitted nullable variable to null. For a key filter that
+// would turn a missing constraint into an empty selection and suppress any default.
+fn omit_undefined(ctx: &async_graphql::Context<'_>, args: &mut Row) {
+    use std::collections::HashSet;
+
+    use async_graphql_value::{Name, Value};
+    use serde_json::Value as Json;
+
+    fn supplied(literal: Option<&Value>, value: &mut Json, missing: &HashSet<&Name>) -> bool {
+        match (literal, value) {
+            (Some(Value::Variable(name)), Json::Null) => return !missing.contains(name),
+            (Some(Value::Object(fields)), Json::Object(row)) => {
+                row.retain(|name, value| supplied(fields.get(name.as_str()), value, missing));
+            }
+            (Some(Value::List(items)), Json::Array(values)) => {
+                // Only omit fields within list items. Never remove an item.
+                for (item, value) in items.iter().zip(values) {
+                    supplied(Some(item), value, missing);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    let env = ctx.query_env;
+    let missing: HashSet<_> = env
+        .operation
+        .node
+        .variable_definitions
+        .iter()
+        .map(|variable| &variable.node)
+        .filter(|def| def.default_value.is_none() && !env.variables.contains_key(&def.name.node))
+        .map(|def| &def.name.node)
+        .collect();
+    if !missing.is_empty() {
+        args.retain(|name, value| supplied(ctx.item.node.get_argument(name).map(|arg| &arg.node), value, &missing));
+    }
+}
+
 fn graphql_error(shared: &Shared, error: Error, path: Option<String>) -> async_graphql::Error {
     let error = match error {
         Error::Validation { field, messages } if field.is_empty() => Error::Validation {
@@ -106,11 +146,15 @@ fn object_field(shared: &Arc<Shared>, plan: FieldPlan) -> Field {
                 .map_err(|_| async_graphql::Error::new("Internal server error"))?;
             let loader = ctx.data::<DataLoader<BatchLoader>>().ok();
             let root = ctx.parent_value.downcast_ref::<Record>().map(|record| &record.0);
+            let mut args = row_from_args(&ctx.args);
+            if plan.has_where_key {
+                omit_undefined(ctx.ctx, &mut args);
+            }
             let call = Call {
                 context,
                 loader,
                 root,
-                args: row_from_args(&ctx.args),
+                args,
             };
 
             let path = ctx.path_node.map(|node| node.to_string_vec().join("."));
@@ -126,7 +170,7 @@ fn object_field(shared: &Arc<Shared>, plan: FieldPlan) -> Field {
                 Err(error) if !plan.field.ty.is_non_null() => {
                     let error = graphql_error(&shared, error, path).into_server_error(ctx.item.pos);
                     ctx.add_error(ctx.set_error_path(error));
-                    Ok(Some(FieldValue::NULL))
+                    Ok(None)
                 }
                 Err(error) => Err(graphql_error(&shared, error, path)),
             }
